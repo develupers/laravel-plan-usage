@@ -42,6 +42,41 @@ class TestablePolarProvider extends PolarProvider
     }
 }
 
+/**
+ * Records the product calls syncProducts() would send to Polar, so a real
+ * (non dry-run) sync can be exercised without the SDK reaching the network.
+ */
+class RecordingPolarProvider extends PolarProvider
+{
+    /** @var list<array{price_id: int, request: Components\ProductCreateOneTime|Components\ProductCreateRecurring}> */
+    public array $created = [];
+
+    /** @var list<array{product_id: string, price_id: int}> */
+    public array $updated = [];
+
+    /** @var list<int> plan price ids whose create call fails */
+    public array $failingPriceIds = [];
+
+    protected function createProduct(Model $plan, PlanPrice $planPrice): string
+    {
+        if (in_array($planPrice->id, $this->failingPriceIds, true)) {
+            throw new RuntimeException('Polar rejected the product.');
+        }
+
+        $this->created[] = [
+            'price_id' => $planPrice->id,
+            'request' => $this->productCreateRequest($plan, $planPrice),
+        ];
+
+        return 'prod_created_'.$planPrice->id;
+    }
+
+    protected function updateProduct(string $productId, Model $plan, PlanPrice $planPrice): void
+    {
+        $this->updated[] = ['product_id' => $productId, 'price_id' => $planPrice->id];
+    }
+}
+
 class PolarProviderTestBillable extends Model implements Billable
 {
     use HasPlanFeatures;
@@ -184,6 +219,115 @@ it('dry runs one Polar product per plan price', function () {
         ->and($result['errors'])->toBeEmpty()
         ->and($result['created'][0]['interval'])->toBe('month')
         ->and($result['updated'][0]['interval'])->toBe('year');
+});
+
+/**
+ * A plan with a monthly and a yearly price, neither pushed to Polar yet.
+ *
+ * @return array{0: Plan, 1: PlanPrice, 2: PlanPrice}
+ */
+function unpushedPolarPlan(array $planAttributes = []): array
+{
+    $plan = Plan::factory()->create($planAttributes);
+    $plan->prices()->delete();
+    $monthly = PlanPrice::factory()->for($plan)->create(['interval' => Interval::MONTH, 'polar_product_id' => null]);
+    $yearly = PlanPrice::factory()->for($plan)->create(['interval' => Interval::YEAR, 'polar_product_id' => null]);
+
+    return [$plan->load('prices'), $monthly, $yearly];
+}
+
+it('creates one Polar product per plan price and saves each id back', function () {
+    config()->set('polar.access_token', 'polar_test_token');
+    [$plan, $monthly, $yearly] = unpushedPolarPlan();
+    $provider = new RecordingPolarProvider;
+
+    $result = $provider->syncProducts([$plan]);
+
+    expect($result['errors'])->toBeEmpty()
+        ->and($result['created'])->toHaveCount(2)
+        ->and(array_column($provider->created, 'price_id'))->toEqualCanonicalizing([$monthly->id, $yearly->id])
+        ->and($monthly->fresh()->polar_product_id)->toBe('prod_created_'.$monthly->id)
+        ->and($yearly->fresh()->polar_product_id)->toBe('prod_created_'.$yearly->id);
+});
+
+it('pushes a lifetime price as a one-time product without a trial', function () {
+    config()->set('polar.access_token', 'polar_test_token');
+    $plan = Plan::factory()->create(['is_lifetime' => true, 'trial_days' => 14]);
+    $plan->prices()->delete();
+    $lifetime = PlanPrice::factory()->for($plan)->create([
+        'interval' => Interval::LIFETIME,
+        'price' => 299,
+        'currency' => 'USD',
+        'polar_product_id' => null,
+    ]);
+    $provider = new RecordingPolarProvider;
+
+    $result = $provider->syncProducts([$plan->load('prices')]);
+
+    expect($result['errors'])->toBeEmpty()
+        ->and($provider->created)->toHaveCount(1)
+        ->and($provider->created[0]['request'])->toBeInstanceOf(Components\ProductCreateOneTime::class)
+        ->and($provider->created[0]['request']->prices[0]->priceAmount)->toBe(29900)
+        ->and($lifetime->fresh()->polar_product_id)->toBe('prod_created_'.$lifetime->id)
+        ->and((new TestablePolarProvider)->updateRequest($plan, $lifetime)->trialIntervalCount)->toBeNull();
+});
+
+it('creates nothing on a second run, and only updates when forced', function () {
+    config()->set('polar.access_token', 'polar_test_token');
+    [$plan, $monthly, $yearly] = unpushedPolarPlan();
+    (new RecordingPolarProvider)->syncProducts([$plan]);
+
+    $rerun = new RecordingPolarProvider;
+    $rerunResult = $rerun->syncProducts([$plan->fresh()->load('prices')]);
+
+    $forced = new RecordingPolarProvider;
+    $forcedResult = $forced->syncProducts([$plan->fresh()->load('prices')], ['force' => true]);
+
+    expect($rerun->created)->toBeEmpty()
+        ->and($rerun->updated)->toBeEmpty()
+        ->and($rerunResult['created'])->toBeEmpty()
+        ->and($rerunResult['updated'])->toHaveCount(2)
+        ->and($forced->created)->toBeEmpty()
+        ->and($forced->updated)->toEqualCanonicalizing([
+            ['product_id' => 'prod_created_'.$monthly->id, 'price_id' => $monthly->id],
+            ['product_id' => 'prod_created_'.$yearly->id, 'price_id' => $yearly->id],
+        ])
+        ->and($forcedResult['errors'])->toBeEmpty()
+        ->and($monthly->fresh()->polar_product_id)->toBe('prod_created_'.$monthly->id);
+});
+
+it('reports a price Polar rejects and still pushes the others', function () {
+    config()->set('polar.access_token', 'polar_test_token');
+    [$plan, $monthly, $yearly] = unpushedPolarPlan(['slug' => 'growth']);
+    // The rejected price goes first, so the yearly push proves the sync carried on.
+    $plan->setRelation('prices', $plan->prices->sortBy(fn (PlanPrice $price): int => $price->is($monthly) ? 0 : 1)->values());
+    $provider = new RecordingPolarProvider;
+    $provider->failingPriceIds = [$monthly->id];
+
+    $result = $provider->syncProducts([$plan]);
+
+    expect($result['errors'])->toHaveCount(1)
+        ->and($result['errors'][0])->toMatchArray([
+            'plan' => 'growth',
+            'plan_price_id' => $monthly->id,
+            'error' => 'Polar rejected the product.',
+        ])
+        ->and($monthly->fresh()->polar_product_id)->toBeNull()
+        ->and($yearly->fresh()->polar_product_id)->toBe('prod_created_'.$yearly->id);
+});
+
+it('refuses a real push without an access token and sends nothing', function () {
+    config()->set('polar.access_token', null);
+    config()->set('plan-usage.polar.access_token', null);
+    [$plan, $monthly] = unpushedPolarPlan();
+    $provider = new RecordingPolarProvider;
+
+    $result = $provider->syncProducts([$plan]);
+
+    expect($result['errors'])->toHaveCount(1)
+        ->and($result['errors'][0]['error'])->toContain('access token not configured')
+        ->and($provider->created)->toBeEmpty()
+        ->and($monthly->fresh()->polar_product_id)->toBeNull();
 });
 
 it('maps local price and trial changes into Polar product requests', function () {
