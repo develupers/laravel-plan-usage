@@ -284,6 +284,58 @@ class QuotaEnforcer
     }
 
     /**
+     * Increment a quota already selected FOR UPDATE on its connection.
+     *
+     * The caller must hold the lock (which we cannot verify), validate the
+     * entitlement and limit, and handle any reset before calling. The returned
+     * row and the original model can be compared before committing.
+     */
+    public function incrementLocked(Model $billable, Feature $feature, Quota $quota, float $amount = 1): Quota
+    {
+        $this->validateAmount($amount);
+
+        $connection = $quota->getConnection();
+        if ($connection->transactionLevel() === 0) {
+            throw new \LogicException('incrementLocked requires an open transaction on the quota connection.');
+        }
+
+        if (! $quota->exists || $quota->billable_type !== $billable->getMorphClass()
+            || (string) $quota->billable_id !== (string) $billable->getKey()
+            || (string) $quota->feature_id !== (string) $feature->getKey()) {
+            throw new \InvalidArgumentException('The quota must belong to the supplied billable and feature.');
+        }
+
+        if ($quota->needsReset()) {
+            throw new \LogicException('Reset the expired quota before calling incrementLocked.');
+        }
+
+        // Guard the stored owner and period too, in case the supplied model is stale.
+        $affected = $quota->newModelQuery()
+            ->whereKey($quota->getKey())
+            ->where('billable_type', $quota->billable_type)
+            ->where('billable_id', $quota->billable_id)
+            ->where('feature_id', $quota->feature_id)
+            ->where('reset_at', $quota->reset_at)
+            ->increment('used', $amount);
+
+        if ($affected !== 1) {
+            throw new \RuntimeException('The locked quota could not be incremented. Check the owner and reset period.');
+        }
+
+        $updated = $quota->newModelQuery()->useWritePdo()->findOrFail($quota->getKey());
+        $snapshot = clone $updated;
+        $connection->afterCommit(function () use ($billable, $feature, $snapshot) {
+            if ($snapshot->limit !== 0.0) {
+                $this->checkWarningThreshold($billable, $feature, $snapshot);
+            }
+
+            $this->clearQuotaCache($billable);
+        });
+
+        return $updated;
+    }
+
+    /**
      * Decrement quota usage (atomic, floors at 0)
      */
     public function decrement(Model $billable, string $featureSlug, float $amount = 1): void

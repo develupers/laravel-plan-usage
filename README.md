@@ -759,6 +759,13 @@ $percentage = PlanUsage::quotas()->getUsagePercentage($account, 'api-calls');
 $canProceed = PlanUsage::quotas()->enforce($account, 'api-calls', 10);
 ```
 
+If your transaction already holds the quota row `FOR UPDATE`, you can call
+`$after = PlanUsage::quotas()->incrementLocked($account, $feature, $before, 1)`.
+You must verify entitlement, handle any due reset, and check the limit first.
+The method cannot verify the lock. It increments in SQL and returns a fresh row
+so you can compare `used` and `reset_at` with `$before` before committing.
+Warnings and quota cache invalidation wait for the outer transaction to commit.
+
 ## 🎪 Events
 
 The package dispatches events you can listen to:
